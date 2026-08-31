@@ -3,6 +3,17 @@ use serde_json::Value;
 
 use crate::protocol::{Job, NodeInfo};
 
+/// Outcome of a claim request against the coordinator.
+#[derive(Debug)]
+pub enum ClaimOutcome {
+    /// A job was assigned to this node.
+    Job(Job),
+    /// The node is eligible but no work is available right now.
+    Idle,
+    /// The node is not eligible for rewards, with a human-readable reason.
+    Ineligible(String),
+}
+
 #[derive(Clone)]
 pub struct CoordinatorClient {
     base: String,
@@ -96,12 +107,12 @@ impl CoordinatorClient {
         Ok(res.json().await?)
     }
 
-    pub async fn claim(&self, node_id: &str) -> Result<Option<Job>> {
+    pub async fn claim(&self, node_id: &str) -> Result<ClaimOutcome> {
         self.claim_track(node_id, "both").await
     }
 
     /// `track`: `host` | `mine` | `both`
-    pub async fn claim_track(&self, node_id: &str, track: &str) -> Result<Option<Job>> {
+    pub async fn claim_track(&self, node_id: &str, track: &str) -> Result<ClaimOutcome> {
         let body = serde_json::json!({
             "nodeId": node_id,
             "track": track,
@@ -114,18 +125,30 @@ impl CoordinatorClient {
             .send()
             .await?;
         if res.status() == reqwest::StatusCode::NO_CONTENT {
-            return Ok(None);
+            return Ok(ClaimOutcome::Idle);
         }
         if !res.status().is_success() {
             return Err(anyhow!("claim: {}", res.text().await.unwrap_or_default()));
+        }
+        let v: Value = res.json().await.context("claim json")?;
+        if v.get("ineligible").and_then(|x| x.as_bool()).unwrap_or(false) {
+            let reason = v
+                .get("reason")
+                .and_then(|x| x.as_str())
+                .unwrap_or("ineligible")
+                .to_string();
+            return Ok(ClaimOutcome::Ineligible(reason));
         }
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Wrap {
             job: Option<Job>,
         }
-        let w: Wrap = res.json().await.context("claim json")?;
-        Ok(w.job)
+        let w: Wrap = serde_json::from_value(v).context("claim job")?;
+        Ok(match w.job {
+            Some(job) => ClaimOutcome::Job(job),
+            None => ClaimOutcome::Idle,
+        })
     }
 
     pub async fn complete(

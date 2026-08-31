@@ -469,18 +469,23 @@ print_next() {
 
   # Protect keys (pick one)
   grid auth                 # default = passkey
+  grid auth keyphrase       # 24-word recovery phrase
   grid auth combo           # password → passkey → keyphrase
 
-  # Mine
+  # Mine native GRID (Genesis-signed rewards, no Solana required)
   grid init --name my-node --class S
-  grid coord                # terminal 1
-  grid node                 # terminal 2
-  grid submit --wait        # terminal 3
+  grid auth keyphrase
+  grid mine
 
   # Host useful containers (requires containerd + nerdctl; no Docker fallback)
   nerdctl info
   grid launch my-compute
   grid host
+
+  # Local coordinator (optional, for development)
+  grid coord                # terminal 1
+  grid node                 # terminal 2
+  grid submit --wait        # terminal 3
 
 Public mesh registry: https://grid-compute.com
   grid registry                 # list peers

@@ -559,3 +559,142 @@ pub fn pending_mint(
 pub fn is_valid_grid_address(a: &str) -> bool {
     is_valid_address(a)
 }
+
+// ─── coordinator-verified sync to Genesis ──────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncLot {
+    pub job_id: String,
+    pub node_id: String,
+    pub amount: f64,
+    pub claimed: bool,
+}
+
+/// Collect all mining-reward lots from the local chain for Genesis sync.
+/// Unclaimed lots → claimed=false (Genesis will add as unclaimed).
+/// Settled/claimed lots → claimed=true (Genesis will credit to wallet directly).
+pub fn collect_sync_lots(config_dir: &Path) -> Result<Vec<SyncLot>> {
+    let chain = ChainState::load(config_dir)?;
+    let mut lots = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    // Unclaimed lots (not yet claimed)
+    for lot in &chain.unclaimed {
+        if seen.insert(lot.job_id.clone()) {
+            lots.push(SyncLot {
+                job_id: lot.job_id.clone(),
+                node_id: lot.node_id.clone(),
+                amount: lot.amount,
+                claimed: false,
+            });
+        }
+    }
+
+    // Claimed lots (from mint txs where job_id is settled)
+    for tx in &chain.txs {
+        if tx.kind != "mint" {
+            continue;
+        }
+        let job_id = tx
+            .memo
+            .as_ref()
+            .and_then(|m| m.strip_prefix("job ").map(|s| s.to_string()));
+        let node_id = tx
+            .to
+            .as_ref()
+            .and_then(|t| t.strip_prefix("unclaimed:").map(|s| s.to_string()));
+        if let (Some(job_id), Some(node_id)) = (job_id, node_id) {
+            if chain.settled_jobs.contains_key(&job_id)
+                && !chain.unclaimed.iter().any(|l| l.job_id == job_id)
+                && seen.insert(job_id.clone())
+            {
+                lots.push(SyncLot {
+                    job_id,
+                    node_id,
+                    amount: tx.amount,
+                    claimed: true,
+                });
+            }
+        }
+    }
+
+    Ok(lots)
+}
+
+pub struct SyncResult {
+    pub imported: u64,
+    pub credited: f64,
+    pub verified: usize,
+    pub rejected: usize,
+    pub rejected_lots: serde_json::Value,
+    pub height: u64,
+    pub block_hash: String,
+    pub balance: f64,
+}
+
+/// Submit local mining rewards to Genesis for coordinator-verified credit.
+/// Genesis calls the coordinator for each lot to verify it was real work.
+/// Only verified lots are credited — cheaters with fake local chains get nothing.
+pub async fn sync_to_genesis(
+    config_dir: &Path,
+    genesis_override: Option<&str>,
+) -> Result<SyncResult> {
+    let dek = require_unlocked(config_dir, "sync to Genesis").await?;
+    let meta = WalletMeta::load(config_dir)?;
+    let lots = collect_sync_lots(config_dir)?;
+
+    if lots.is_empty() {
+        bail!("no mining rewards found in local chain to sync");
+    }
+
+    // Sign the lot list with the wallet key.
+    let mut msg = format!("GRID-IMPORT-v1\n{}\n{}\n", meta.address, lots.len());
+    for lot in &lots {
+        msg.push_str(&format!(
+            "{}|{}|{:.12}|{}\n",
+            lot.job_id, lot.node_id, lot.amount, lot.claimed
+        ));
+    }
+    let signature = sign_operator(config_dir, &dek, msg.as_bytes())?;
+
+    let body = serde_json::json!({
+        "address": meta.address,
+        "publicKey": meta.pubkey_hex,
+        "signature": signature,
+        "lots": lots,
+    });
+
+    let genesis_url = resolve_genesis_url(genesis_override);
+    let client = genesis_client();
+
+    let resp = client
+        .post(format!("{genesis_url}/v1/admin/import-rewards"))
+        .json(&body)
+        .send()
+        .await
+        .context("failed to submit import request to Genesis")?;
+
+    let status = resp.status();
+    let body: serde_json::Value = if status.is_success() {
+        resp.json().await.context("failed to parse Genesis response")?
+    } else {
+        let err: serde_json::Value = resp.json().await.unwrap_or_default();
+        let error = err["error"].as_str().unwrap_or("unknown error");
+        bail!("Genesis rejected import (HTTP {status}): {error}");
+    };
+
+    // Sync the updated balance back to the local chain.
+    sync_wallet(config_dir, Some(&genesis_url)).await?;
+
+    Ok(SyncResult {
+        imported: body["imported"].as_u64().unwrap_or(0),
+        credited: body["credited"].as_f64().unwrap_or(0.0),
+        verified: body["verified"].as_u64().unwrap_or(0) as usize,
+        rejected: body["rejected"].as_u64().unwrap_or(0) as usize,
+        rejected_lots: body["rejectedLots"].clone(),
+        height: body["height"].as_u64().unwrap_or(0),
+        block_hash: body["blockHash"].as_str().unwrap_or("").to_string(),
+        balance: body["balance"].as_f64().unwrap_or(0.0),
+    })
+}

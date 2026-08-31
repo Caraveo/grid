@@ -1,0 +1,32 @@
+version: 0.2
+
+# GRID CLI — Windows x86_64 build (AWS CodeBuild)
+# Source: S3 tarball of the grid repo.
+# Produces artifact: dist/grid-windows-x86_64.exe
+#
+# Requires a Windows CodeBuild environment. Strawberry Perl is installed for
+# the vendored OpenSSL build dependency (matches the GitHub Actions workflow).
+
+phases:
+  install:
+    commands:
+      - choco install strawberryperl -y --no-progress
+      - $env:PATH = "C:\Strawberry\perl\bin;$env:PATH"
+      - $env:PERL = "C:\Strawberry\perl\bin\perl.exe"
+      - Invoke-WebRequest -Uri https://win.rustup.rs/x86_64 -OutFile rustup-init.exe
+      - .\rustup-init.exe -y --default-toolchain stable --profile minimal
+      - $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+      - rustc --version
+      - cargo --version
+  build:
+    commands:
+      - $env:PATH = "C:\Strawberry\perl\bin;$env:USERPROFILE\.cargo\bin;$env:PATH"
+      - $env:PERL = "C:\Strawberry\perl\bin\perl.exe"
+      - cargo build --release --locked
+      - New-Item -ItemType Directory -Force dist
+      - Copy-Item target\release\grid.exe dist\grid-windows-x86_64.exe
+artifacts:
+  files:
+    - dist\grid-windows-x86_64.exe
+  name: grid-windows-x86_64
+  discard-paths: no

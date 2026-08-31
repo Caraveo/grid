@@ -1,0 +1,12 @@
+/app/target-linux/x86_64-unknown-linux-gnu/release/deps/rtoolbox-aa65f0d7d5f516d6.d: /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/lib.rs /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/atty.rs /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/fix_line_issues.rs /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/print_tty.rs /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/safe_string.rs /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/safe_vec.rs
+
+/app/target-linux/x86_64-unknown-linux-gnu/release/deps/librtoolbox-aa65f0d7d5f516d6.rlib: /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/lib.rs /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/atty.rs /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/fix_line_issues.rs /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/print_tty.rs /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/safe_string.rs /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/safe_vec.rs
+
+/app/target-linux/x86_64-unknown-linux-gnu/release/deps/librtoolbox-aa65f0d7d5f516d6.rmeta: /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/lib.rs /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/atty.rs /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/fix_line_issues.rs /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/print_tty.rs /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/safe_string.rs /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/safe_vec.rs
+
+/usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/lib.rs:
+/usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/atty.rs:
+/usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/fix_line_issues.rs:
+/usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/print_tty.rs:
+/usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/safe_string.rs:
+/usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rtoolbox-0.0.5/src/safe_vec.rs:

@@ -49,7 +49,8 @@ pub struct NodeConfig {
     pub region: String,
     #[serde(default = "default_coordinator")]
     pub coordinator: String,
-    /// Solana wallet that receives verified GRID mining rewards (devnet pilot).
+    /// Optional Solana devnet compatibility wallet. Native GRID (Genesis-signed)
+    /// is the default reward path; this is only for external settlement testing.
     #[serde(default)]
     pub solana_reward_wallet: Option<String>,
     #[serde(default = "default_gpu")]

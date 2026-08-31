@@ -17,7 +17,7 @@
   <a href="https://discord.gg/nVs7NBCuqZ">Discord</a>
 </p>
 
-[![Version](https://img.shields.io/badge/version-0.2.20-blue.svg)](https://github.com/Caraveo/grid/releases/tag/v0.2.20)
+[![Version](https://img.shields.io/badge/version-0.2.30-blue.svg)](https://github.com/Caraveo/grid/releases/tag/v0.2.30)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-blue.svg)](https://github.com/Caraveo/grid/releases)
 [![Language](https://img.shields.io/badge/Rust-2021-orange.svg)](https://www.rust-lang.org/)
 [![Network](https://img.shields.io/badge/network-Genesis%20pilot-ec8a26.svg)](https://explorer.grid-compute.com)
@@ -25,7 +25,7 @@
 > **Canonical project:** This is the primary GRID repository. It contains the
 > protocol, Rust CLI, P2P node, blockchain, mining, wallet, and Engine runtime.
 > The related repositories below provide the public site, coordinator, MESH
-> desktop client, and Solana integration.
+> desktop client, and optional Solana devnet compatibility rail.
 
 > **Network status:** GRID is a public, Genesis-led production pilot. It is **not** decentralized mainnet consensus and must not be represented as such. A single Genesis leader currently finalizes canonical blocks; enforced independent validator quorum, audits, and hardened production operations remain launch gates.
 
@@ -161,9 +161,9 @@ GRID_GLOBE_REGION=NA-US-NM
 
 Then restart the relevant `grid peer`, `grid mine`, or `grid node` process. The node signs registry heartbeats with a dedicated local key; private key material remains on the operator machine.
 
-### Devnet reward wallet
+### Optional Solana devnet compatibility rail
 
-The Solana path is a **development-network pilot** for testing reward settlement UX, not a public-market or mainnet launch.
+Native Genesis-signed GRID is the default mining reward path. Solana remains an optional **development-network compatibility rail** for testing external settlement UX, not a public-market or mainnet launch.
 
 ```bash
 grid solana create

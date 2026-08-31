@@ -339,6 +339,52 @@ impl ChainState {
         actual
     }
 
+    /// Import a coordinator-verified mining reward directly to a wallet balance.
+    /// Used by Genesis sync: mints + claims in one step (skips the unclaimed pool).
+    /// Anti-cheat: caller (Genesis) must verify with coordinator before calling.
+    pub fn import_claimed_lot(
+        &mut self,
+        address: &str,
+        node_id: &str,
+        job_id: &str,
+        amount: f64,
+        commitment: &str,
+    ) -> f64 {
+        let _ = self.apply_protocol_burns();
+        let epoch_headroom = self.epoch_headroom();
+
+        if amount <= 0.0 || !amount.is_finite() {
+            return 0.0;
+        }
+        if self.settled_jobs.contains_key(job_id) {
+            return 0.0;
+        }
+        if self.unclaimed.iter().any(|l| l.job_id == job_id) {
+            return 0.0;
+        }
+        let actual = amount.min(self.mint_headroom()).min(epoch_headroom);
+        if actual <= 0.0 {
+            return 0.0;
+        }
+        self.total_minted += actual;
+        self.epoch_minted += actual;
+        let addr = normalize_address(address).unwrap_or_else(|_| address.to_string());
+        *self.accounts.entry(addr.clone()).or_insert(0.0) += actual;
+        self.settled_jobs
+            .insert(job_id.to_string(), "imported".to_string());
+        self.push_tx(ChainTx {
+            id: format!("import_{}", Uuid::new_v4()),
+            kind: "import".into(),
+            at: now_rfc(),
+            from: Some(format!("unclaimed:{node_id}")),
+            to: Some(addr),
+            amount: actual,
+            memo: Some(format!("job {job_id} (coordinator-verified)")),
+            signature: Some(commitment.to_string()),
+        });
+        actual
+    }
+
     /// Move unclaimed lots → grid0 account (on-chain claim).
     pub fn claim_to_address(
         &mut self,

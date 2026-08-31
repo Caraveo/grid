@@ -13,10 +13,13 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use tower_http::cors::CorsLayer;
 
+use crate::address::encode_payment_hex;
 use crate::arc_protocol::{validate_signed_send, SignedArcSend};
 use crate::blockchain::{block_hash, ChainReplica};
 use crate::chain::ChainState;
 use crate::exchange::{ExchangeStateV1, SignedExchangeIntent};
+
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
 use super::keys::GenesisKeys;
 use super::store::GenesisStore;
@@ -27,6 +30,7 @@ struct App {
     config_dir: PathBuf,
     keys: GenesisKeys,
     transition_lock: Mutex<()>,
+    coordinator_url: String,
 }
 
 fn open_store(app: &App) -> Result<GenesisStore, StatusCode> {
@@ -39,10 +43,14 @@ pub async fn run_genesis_server(config_dir: PathBuf, bind: &str, keys: GenesisKe
     let pubkey = store.keys().public_hex();
     let epoch = store.epoch();
 
+    let coordinator_url = std::env::var("GRID_COORDINATOR_URL")
+        .unwrap_or_else(|_| "https://coordinator.grid-compute.com".to_string());
+
     let app_state = Arc::new(App {
         config_dir: config_dir.clone(),
         keys,
         transition_lock: Mutex::new(()),
+        coordinator_url,
     });
 
     let app = Router::new()
@@ -65,6 +73,7 @@ pub async fn run_genesis_server(config_dir: PathBuf, bind: &str, keys: GenesisKe
         // Announce is a *request to be noticed* — does NOT auto-track or ban.
         // Genesis operator still must `grid genesis track` locally.
         .route("/v1/announce", post(announce_handler))
+        .route("/v1/admin/import-rewards", post(import_rewards_handler))
         // ARK is native-only. The browser origin remains limited to the public
         // GRID site for operational diagnostics; native clients send no Origin.
         .layer(
@@ -73,8 +82,8 @@ pub async fn run_genesis_server(config_dir: PathBuf, bind: &str, keys: GenesisKe
                 .allow_methods([Method::GET, Method::POST])
                 .allow_headers([header::CONTENT_TYPE]),
         )
-        // Keep the application safe even if the reverse proxy is bypassed.
-        .layer(DefaultBodyLimit::max(16 * 1024))
+        // Import-rewards can carry hundreds of lots; allow up to 1 MiB.
+        .layer(DefaultBodyLimit::max(1024 * 1024))
         .with_state(app_state);
 
     let addr: SocketAddr = bind.parse()?;
@@ -89,6 +98,7 @@ pub async fn run_genesis_server(config_dir: PathBuf, bind: &str, keys: GenesisKe
     println!("  GET  /v1/pubkey  genesis public key");
     println!("  GET  /v1/wallet/:address  public balance + activity");
     println!("  GET  /v1/wallet/:address/nonce  next anti-replay nonce");
+    println!("  POST /v1/admin/import-rewards  coordinator-verified local chain sync");
     println!("  POST /v1/transactions  verify + commit signed ARK transfer");
     println!("  GET  /v1/exchange/status  authoritative exchange state summary");
     println!("  POST /v1/exchange/transitions  verify + commit exchange transition");
@@ -383,6 +393,12 @@ async fn chain_handler(State(app): State<Arc<App>>) -> Result<Json<serde_json::V
     let chain = ChainReplica::load(&app.config_dir)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
+    // The Genesis operator is the canonical block producer, so its local
+    // ChainState holds the authoritative supply totals (minted/burned/
+    // circulating) for the entire signed chain — not any single peer's view.
+    let state = ChainState::load(&app.config_dir).unwrap_or_default();
+    let balances_sum: f64 = state.accounts.values().sum();
+    let unclaimed_sum: f64 = state.unclaimed.iter().map(|l| l.amount).sum();
     let blocks = chain
         .blocks
         .iter()
@@ -407,6 +423,14 @@ async fn chain_handler(State(app): State<Arc<App>>) -> Result<Json<serde_json::V
         "height": chain.tip().height,
         "tipHash": block_hash(chain.tip()).unwrap_or_default(),
         "recoveryKeys": chain.recovery_pubkeys.len(),
+        "totalMinted": state.total_minted,
+        "circulating": state.circulating(),
+        "totalBurned": state.total_burned,
+        "mintHeadroom": state.mint_headroom(),
+        "accounts": state.accounts.len(),
+        "unclaimedLots": state.unclaimed.len(),
+        "balancesSum": balances_sum,
+        "unclaimedSum": unclaimed_sum,
         "blocks": blocks,
     })))
 }
@@ -460,4 +484,187 @@ async fn announce_handler(
         "accepted": "announce_logged",
         "note": "Genesis must run: grid genesis track — bans never apply from announce",
     }))
+}
+
+// ─── coordinator-verified reward import ──────────────────────────────
+
+#[derive(Deserialize)]
+struct ImportLot {
+    job_id: String,
+    node_id: String,
+    amount: f64,
+    claimed: bool,
+}
+
+#[derive(Deserialize)]
+struct ImportRewardsRequest {
+    address: String,
+    public_key: String,
+    signature: String,
+    lots: Vec<ImportLot>,
+}
+
+/// Verify each lot against the coordinator before crediting on the canonical chain.
+/// Anti-cheat: Genesis calls `GET /v1/jobs/:id` for every lot and checks
+/// status==verified, earnCredits>=amount, assignedNodeId==node_id.
+async fn import_rewards_handler(
+    State(app): State<Arc<App>>,
+    Json(req): Json<ImportRewardsRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _guard = app.transition_lock.lock().await;
+
+    // 1. Verify wallet signature over the lot list.
+    let pk_bytes = hex::decode(&req.public_key).map_err(|e| bad_request(format!("bad pubkey hex: {e}")))?;
+    let pk_arr: [u8; 32] = pk_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| bad_request("pubkey must be 32 bytes"))?;
+    let vk = VerifyingKey::from_bytes(&pk_arr).map_err(|_| bad_request("invalid pubkey"))?;
+    let sig_bytes = hex::decode(&req.signature).map_err(|e| bad_request(format!("bad sig hex: {e}")))?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| bad_request("signature must be 64 bytes"))?;
+    let sig = Signature::from_bytes(&sig_arr);
+
+    let mut msg = format!("GRID-IMPORT-v1\n{}\n{}\n", req.address, req.lots.len());
+    for lot in &req.lots {
+        msg.push_str(&format!(
+            "{}|{}|{:.12}|{}\n",
+            lot.job_id, lot.node_id, lot.amount, lot.claimed
+        ));
+    }
+    vk.verify(msg.as_bytes(), &sig)
+        .map_err(|_| bad_request("invalid wallet signature"))?;
+
+    // 2. Verify the pubkey matches the claimed address.
+    let derived = encode_payment_hex(&req.public_key)
+        .map_err(|e| bad_request(format!("address derivation failed: {e}")))?;
+    if derived != req.address {
+        return Err(bad_request("pubkey does not match address"));
+    }
+
+    // 3. Verify each lot with the coordinator.
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| internal_error(format!("http client build failed: {e}")))?;
+
+    let mut verified: Vec<(&ImportLot, String)> = Vec::new();
+    let mut rejected: Vec<serde_json::Value> = Vec::new();
+
+    for lot in &req.lots {
+        let url = format!("{}/v1/jobs/{}", app.coordinator_url, lot.job_id);
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let job: serde_json::Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| internal_error(format!("coordinator parse error: {e}")))?;
+                let status = job["status"].as_str().unwrap_or("");
+                let earn = job["earnCredits"].as_f64().unwrap_or(0.0);
+                let assigned_node = job["assignedNodeId"].as_str().unwrap_or("");
+                let result_commitment = job["resultCommitment"].as_str().unwrap_or("");
+
+                if status == "verified"
+                    && earn >= lot.amount
+                    && assigned_node == lot.node_id
+                {
+                    verified.push((lot, result_commitment.to_string()));
+                } else {
+                    rejected.push(serde_json::json!({
+                        "jobId": lot.job_id,
+                        "reason": "coordinator verification failed",
+                        "status": status,
+                        "earnCredits": earn,
+                        "assignedNodeId": assigned_node,
+                    }));
+                }
+            }
+            Ok(resp) => {
+                rejected.push(serde_json::json!({
+                    "jobId": lot.job_id,
+                    "reason": format!("coordinator returned HTTP {}", resp.status()),
+                }));
+            }
+            Err(e) => {
+                rejected.push(serde_json::json!({
+                    "jobId": lot.job_id,
+                    "reason": format!("coordinator unreachable: {e}"),
+                }));
+            }
+        }
+    }
+
+    // 4. Credit verified lots on the canonical chain.
+    let state = ChainState::load(&app.config_dir).map_err(internal_error)?;
+    let replica = ChainReplica::load(&app.config_dir)
+        .map_err(internal_error)?
+        .ok_or_else(|| api_error(StatusCode::SERVICE_UNAVAILABLE, "chain is not initialized"))?;
+
+    let mut next_state = state.clone();
+    let mut imported = 0u64;
+    let mut credited = 0.0f64;
+
+    for (lot, commitment) in &verified {
+        let actual = if lot.claimed {
+            next_state.import_claimed_lot(
+                &req.address,
+                &lot.node_id,
+                &lot.job_id,
+                lot.amount,
+                commitment,
+            )
+        } else {
+            next_state.mint_unclaimed(
+                &lot.node_id,
+                &lot.job_id,
+                lot.amount,
+                commitment,
+            )
+        };
+        if actual > 0.0 {
+            imported += 1;
+            credited += actual;
+        }
+    }
+
+    if imported == 0 {
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "imported": 0,
+            "verified": verified.len(),
+            "rejected": rejected.len(),
+            "rejectedLots": rejected,
+            "note": "no new lots to import (all already settled or rejected)",
+        })));
+    }
+
+    // 5. Append a signed block with the import transactions.
+    let mut next_replica = replica.clone();
+    let block = next_replica
+        .append_leader_block(&app.keys, &next_state, vec![])
+        .map_err(internal_error)?;
+
+    next_state.save(&app.config_dir).map_err(internal_error)?;
+    next_replica.save(&app.config_dir).map_err(internal_error)?;
+
+    let balance = next_state.balance(&req.address);
+
+    println!(
+        "[genesis] import-rewards: {} lots imported ({:.6} GRID), {} rejected, balance={:.6}",
+        imported, credited, rejected.len(), balance
+    );
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "imported": imported,
+        "credited": credited,
+        "verified": verified.len(),
+        "rejected": rejected.len(),
+        "rejectedLots": rejected,
+        "height": block.height,
+        "blockHash": block_hash(&block).unwrap_or_default(),
+        "balance": balance,
+    })))
 }

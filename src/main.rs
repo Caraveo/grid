@@ -652,6 +652,12 @@ enum WalletCmd {
         #[arg(long, env = "GRID_GENESIS")]
         genesis: Option<String>,
     },
+    /// Submit local mining rewards to Genesis (coordinator-verified, anti-cheat)
+    SyncToGenesis {
+        /// Genesis endpoint URL (overrides GRID_GENESIS env var)
+        #[arg(long, env = "GRID_GENESIS")]
+        genesis: Option<String>,
+    },
     /// Recent wallet transactions
     History {
         #[arg(long, default_value = "20")]
@@ -1815,7 +1821,7 @@ async fn run_wallet(config_dir: &PathBuf, action: WalletCmd) -> Result<()> {
     use grid::chain::{ChainState, MAX_SUPPLY};
     use grid::wallet::{
         burn_check, claim_to_wallet, print_burn_banner, print_history, print_status, receive_tx,
-        send, sync_wallet, wallet_init, WalletMeta, CLAIM_DEADLINE_DAYS,
+        send, sync_to_genesis, sync_wallet, wallet_init, WalletMeta, CLAIM_DEADLINE_DAYS,
     };
 
     match action {
@@ -1912,6 +1918,30 @@ async fn run_wallet(config_dir: &PathBuf, action: WalletCmd) -> Result<()> {
             }
             println!("  height:   {}", sync.height);
             println!("  tip:      {}", sync.tip_hash);
+        }
+        WalletCmd::SyncToGenesis { genesis } => {
+            print_burn_banner();
+            println!("Submitting local mining rewards to Genesis for coordinator verification…");
+            let lots = grid::wallet::collect_sync_lots(config_dir)?;
+            println!("  local lots found: {} (claimed: {}, unclaimed: {})",
+                lots.len(),
+                lots.iter().filter(|l| l.claimed).count(),
+                lots.iter().filter(|l| !l.claimed).count());
+            let result = sync_to_genesis(config_dir, genesis.as_deref()).await?;
+            println!("✓ Genesis sync complete (coordinator-verified)");
+            println!("  imported:  {} lots", result.imported);
+            println!("  credited:  {:.6} GRID", result.credited);
+            println!("  verified:  {} lots", result.verified);
+            println!("  rejected:  {} lots", result.rejected);
+            if result.rejected > 0 {
+                println!("  rejected lots: {}", result.rejected_lots);
+            }
+            println!("  height:    {}", result.height);
+            println!("  blockHash: {}", result.block_hash);
+            println!("  balance:   {:.6} GRID (on Genesis)", result.balance);
+            println!();
+            println!("  Only coordinator-verified mining rewards were credited.");
+            println!("  Cheaters with fake local chains get nothing.");
         }
         WalletCmd::Pair { request } => {
             let request = match request {
