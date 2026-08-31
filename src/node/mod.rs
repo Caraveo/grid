@@ -9,7 +9,7 @@ use tracing::{debug, info, warn};
 
 use crate::compute;
 use crate::config::NodeConfig;
-use crate::coord::CoordinatorClient;
+use crate::coord::{ClaimOutcome, CoordinatorClient};
 use crate::earn::EarnLedger;
 use crate::executor::execute;
 use crate::mesh_ping;
@@ -80,6 +80,7 @@ async fn run_operator(
         let short = if pk.len() > 16 { &pk[..16] } else { pk };
         println!("  operator     {short}…");
     }
+    println!("  rewards      native GRID (Genesis-signed)");
     if let Some(ref wallet) = solana_reward_wallet {
         let short = if wallet.len() > 16 {
             &wallet[..16]
@@ -88,7 +89,7 @@ async fn run_operator(
         };
         println!("  solana       {short}… (devnet rewards)");
     } else {
-        println!("  solana       off (run grid init with --solana-wallet)");
+        println!("  solana       off (optional devnet compatibility rail)");
     }
     println!("  registry     {}", mesh_ping::registry_url());
     if mesh_ping::resolve_coords(&cfg).is_some() {
@@ -149,6 +150,7 @@ async fn run_operator(
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
             loop {
                 tick.tick().await;
+                mesh_ping::ping_globe(&cfg_hb, false).await;
                 match client
                     .heartbeat(
                         &id,
@@ -166,7 +168,6 @@ async fn run_operator(
                     Ok(_) => {
                         let _ = compute::heartbeat_computes(&cdir);
                         compute::announce_computes(&cdir, &id, &label).await;
-                        mesh_ping::ping_globe(&cfg_hb, false).await;
                     }
                     Err(e) => debug!("heartbeat: {e}"),
                 }
@@ -197,7 +198,7 @@ async fn run_operator(
 
     loop {
         match client.claim_track(&cfg.node_id, track).await {
-            Ok(Some(job)) => {
+            Ok(ClaimOutcome::Job(job)) => {
                 println!("claimed {} kind={}", job.id, job.kind);
                 let kind = match JobKind::parse(&job.kind) {
                     Ok(k) => k,
@@ -279,8 +280,13 @@ async fn run_operator(
                     Err(e) => eprintln!("complete error: {e}"),
                 }
             }
-            Ok(None) => {
+            Ok(ClaimOutcome::Idle) => {
                 tokio::time::sleep(std::time::Duration::from_millis(cfg.poll_ms)).await;
+            }
+            Ok(ClaimOutcome::Ineligible(reason)) => {
+                eprintln!("  ineligible: {reason}");
+                eprintln!("  backing off 30s — fix the issue above and grid mine will resume automatically");
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             }
             Err(e) => {
                 debug!("claim: {e}");

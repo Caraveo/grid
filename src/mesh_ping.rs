@@ -141,6 +141,89 @@ fn heartbeat_key_path(config_dir: &Path) -> PathBuf {
     config_dir.join("keys").join("mesh-heartbeat.key")
 }
 
+fn globe_coords_cache_path() -> PathBuf {
+    heartbeat_config_dir().join("keys").join("globe-coords.json")
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct GeoIpResponse {
+    #[serde(default)]
+    latitude: Option<f64>,
+    #[serde(default)]
+    longitude: Option<f64>,
+    #[serde(default)]
+    region: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedCoords {
+    lat: f64,
+    lng: f64,
+    region: String,
+    fetched_at: String,
+}
+
+fn load_cached_coords() -> Option<CachedCoords> {
+    let path = globe_coords_cache_path();
+    let raw = fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_cached_coords(lat: f64, lng: f64, region: &str) {
+    let cached = CachedCoords {
+        lat,
+        lng,
+        region: region.to_string(),
+        fetched_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let path = globe_coords_cache_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, serde_json::to_string_pretty(&cached).unwrap_or_default()).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+async fn detect_coords_from_ip() -> Option<(f64, f64, String)> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .ok()?;
+    let resp = client
+        .get("https://ipapi.co/json/")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let geo: GeoIpResponse = resp.json().await.ok()?;
+    let lat = geo.latitude?;
+    let lng = geo.longitude?;
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lng) {
+        return None;
+    }
+    let region = geo
+        .region
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("AUTO")
+        .to_uppercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+        .take(16)
+        .collect();
+    Some((lat, lng, region))
+}
+
 #[cfg(unix)]
 fn create_secret(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -294,7 +377,7 @@ fn signed_heartbeat(cfg: &NodeConfig, lat: f64, lng: f64, region: &str) -> Resul
     signed_heartbeat_with_dir(&heartbeat_config_dir(), cfg, lat, lng, region)
 }
 
-/// Resolve opt-in globe coords: env wins, then config.
+/// Resolve opt-in globe coords: env wins, then config, then cached auto-detected.
 pub fn resolve_coords(cfg: &NodeConfig) -> Option<(f64, f64, String)> {
     let lat = std::env::var("GRID_GLOBE_LAT")
         .ok()
@@ -323,7 +406,16 @@ pub fn resolve_coords(cfg: &NodeConfig) -> Option<(f64, f64, String)> {
             }
             Some((la, lo, region))
         }
-        _ => None,
+        _ => {
+            if let Some(cached) = load_cached_coords() {
+                if (-90.0..=90.0).contains(&cached.lat)
+                    && (-180.0..=180.0).contains(&cached.lng)
+                {
+                    return Some((cached.lat, cached.lng, cached.region));
+                }
+            }
+            None
+        }
     }
 }
 
@@ -445,8 +537,23 @@ fn trunc(s: &str, n: usize) -> String {
 pub async fn ping_globe(cfg: &NodeConfig, force: bool) {
     let base = site_url();
 
+    if resolve_coords(cfg).is_none() {
+        if load_cached_coords().is_none() {
+            info!("globe ping: no coords — auto-detecting from IP…");
+            if let Some((lat, lng, region)) = detect_coords_from_ip().await {
+                info!("globe ping: auto-detected {lat:.2}, {lng:.2} ({region})");
+                save_cached_coords(lat, lng, &region);
+            } else {
+                warn!("globe ping skipped (no coords and auto-detect failed) — set GRID_GLOBE_LAT/LNG to join registry");
+                return;
+            }
+        } else {
+            debug!("globe ping: using cached auto-detected coords");
+        }
+    }
+
     let Some((lat, lng, region)) = resolve_coords(cfg) else {
-        info!("globe ping skipped (no coords) — set GRID_GLOBE_LAT/LNG to join registry");
+        warn!("globe ping skipped (coords resolution failed)");
         return;
     };
 
