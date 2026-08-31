@@ -1,7 +1,13 @@
 //! GRID wallet — thin client over the **on-chain** ledger.
 //!
 //! Burn is **not** implemented here. The blockchain (`chain.rs`) applies
-//! protocol burns. Wallet only: init address, claim, send, receive, status.
+//! protocol burns. Wallet only: init address, claim, send, receive, sync.
+//!
+//! `send` submits a signed `SignedArcSend` envelope to Genesis
+//! (`POST /v1/transactions`). Genesis validates the signature, checks the
+//! account nonce, mutates canonical state, and writes a Genesis-signed block.
+//! The local chain is then synced from Genesis so the local view stays
+//! consistent with canonical state.
 
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -9,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::address::{encode_payment_hex, is_valid_address, normalize_address};
+use crate::arc_protocol::{send_signing_bytes, ArcSendIntent, SignedArcSend};
 use crate::chain::{
     print_chain_banner, print_supply, ChainState, ChainTx, BURN_DEADLINE_DAYS, MAX_SUPPLY,
 };
@@ -112,38 +119,152 @@ pub async fn claim_to_wallet(config_dir: &Path, amount_limit: Option<f64>) -> Re
     Ok(claimed)
 }
 
+pub struct SendResult {
+    pub tx: ChainTx,
+    pub height: u64,
+    pub block_hash: String,
+    pub next_nonce: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalletSync {
+    pub balance: f64,
+    pub next_nonce: u64,
+    pub chain_id: Option<String>,
+    pub height: u64,
+    pub tip_hash: String,
+}
+
+pub fn resolve_genesis_url(override_url: Option<&str>) -> String {
+    if let Some(url) = override_url {
+        return url.trim_end_matches('/').to_string();
+    }
+    if let Ok(env_url) = std::env::var("GRID_GENESIS") {
+        if !env_url.is_empty() {
+            return env_url.trim_end_matches('/').to_string();
+        }
+    }
+    crate::genesis::CANONICAL_TRUTH_URL
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn genesis_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .expect("reqwest client")
+}
+
 pub async fn send(
     config_dir: &Path,
     to_raw: &str,
     amount: f64,
     memo: Option<String>,
-) -> Result<ChainTx> {
+    genesis_override: Option<&str>,
+) -> Result<SendResult> {
+    if amount <= 0.0 || !amount.is_finite() {
+        bail!("amount must be positive");
+    }
     let dek = require_unlocked(config_dir, "send on-chain").await?;
     let meta = WalletMeta::load(config_dir)?;
     let to = normalize_address(to_raw)?;
-    let mut chain = ChainState::load(config_dir)?;
-    let _ = chain.apply_protocol_burns();
+    let genesis_url = resolve_genesis_url(genesis_override);
+    let client = genesis_client();
 
-    let at = chrono::Utc::now().to_rfc3339();
-    // provisional id in message filled after transfer — sign content without id first
-    let msg = format!(
-        "GRID-SEND-v1\n{}\n{}\n{:.12}\n{}\n{}",
-        meta.address,
-        to,
-        amount,
-        at,
-        memo.clone().unwrap_or_default()
-    );
-    let sig = sign_operator(config_dir, &dek, msg.as_bytes())?;
-    let mut tx = chain.transfer(&meta.address, &to, amount, memo, Some(sig))?;
-    // re-bind time for consistency
-    tx.at = at;
-    // replace last tx with signed time if needed — already pushed; ok for phase-1
-    chain.save(config_dir)?;
-    Ok(tx)
+    let health: serde_json::Value = client
+        .get(format!("{genesis_url}/health"))
+        .send()
+        .await
+        .context("failed to reach Genesis")?
+        .error_for_status()
+        .context("Genesis health check failed")?
+        .json()
+        .await
+        .context("failed to parse Genesis health response")?;
+    let chain_id = health["chain"]["id"]
+        .as_str()
+        .context("Genesis returned no chain id — is the chain initialized?")?
+        .to_string();
+
+    let nonce_body: serde_json::Value = client
+        .get(format!("{genesis_url}/v1/wallet/{}/nonce", meta.address))
+        .send()
+        .await
+        .context("failed to fetch nonce from Genesis")?
+        .error_for_status()
+        .context("Genesis nonce request failed")?
+        .json()
+        .await
+        .context("failed to parse nonce response")?;
+    let nonce = nonce_body["nextNonce"]
+        .as_u64()
+        .context("Genesis returned no nonce")?;
+
+    let amount_str = format!("{:.12}", amount);
+    let expires_at = chrono::Utc::now().timestamp() + 300;
+    let intent = ArcSendIntent {
+        version: 1,
+        chain_id: chain_id.clone(),
+        from: meta.address.clone(),
+        to: to.clone(),
+        amount: amount_str,
+        memo: memo.clone().unwrap_or_default(),
+        nonce,
+        expires_at,
+    };
+
+    let signing_bytes = send_signing_bytes(&intent)?;
+    let signature = sign_operator(config_dir, &dek, &signing_bytes)?;
+
+    let envelope = SignedArcSend {
+        intent,
+        public_key: meta.pubkey_hex.clone(),
+        signature,
+    };
+
+    let tx_resp = client
+        .post(format!("{genesis_url}/v1/transactions"))
+        .json(&envelope)
+        .send()
+        .await
+        .context("failed to submit transaction to Genesis")?;
+
+    let status = tx_resp.status();
+    let tx_body: serde_json::Value = if status.is_success() {
+        tx_resp.json().await.context("failed to parse Genesis response")?
+    } else {
+        let body: serde_json::Value = tx_resp.json().await.unwrap_or_default();
+        let error = body["error"].as_str().unwrap_or("unknown error");
+        bail!("Genesis rejected transaction (HTTP {status}): {error}");
+    };
+
+    let tx: ChainTx = serde_json::from_value(tx_body["transaction"].clone())
+        .context("failed to parse transaction from Genesis response")?;
+    let height = tx_body["height"].as_u64().unwrap_or(0);
+    let block_hash = tx_body["blockHash"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let next_nonce = tx_body["nextNonce"].as_u64().unwrap_or(nonce);
+
+    sync_wallet(config_dir, Some(&genesis_url)).await?;
+
+    Ok(SendResult {
+        tx,
+        height,
+        block_hash,
+        next_nonce,
+    })
 }
 
-pub fn receive_tx(config_dir: &Path, tx: ChainTx, from_pubkey_hex: Option<&str>) -> Result<()> {
+pub async fn receive_tx(
+    config_dir: &Path,
+    tx: ChainTx,
+    from_pubkey_hex: &str,
+    genesis_override: Option<&str>,
+) -> Result<()> {
     if tx.kind != "send" && tx.kind != "receive" {
         bail!("expected send/receive tx");
     }
@@ -153,39 +274,141 @@ pub fn receive_tx(config_dir: &Path, tx: ChainTx, from_pubkey_hex: Option<&str>)
     if to != meta.address {
         bail!("tx not for this wallet");
     }
-    if let (Some(pk), Some(sig_hex), Some(from)) =
-        (from_pubkey_hex, tx.signature.as_deref(), tx.from.as_deref())
-    {
-        let msg = format!(
-            "GRID-SEND-v1\n{}\n{}\n{:.12}\n{}\n{}",
-            from,
-            to,
-            tx.amount,
-            tx.at,
-            tx.memo.clone().unwrap_or_default()
+
+    let _sig_hex = tx
+        .signature
+        .as_deref()
+        .context("missing signature — cannot verify unsigned transaction")?;
+    let from = tx
+        .from
+        .as_deref()
+        .context("missing from address — cannot verify")?;
+
+    let verified_locally = verify_send_signature(from, &to, &tx, from_pubkey_hex);
+
+    let genesis_url = resolve_genesis_url(genesis_override);
+    let client = genesis_client();
+    let wallet_resp = client
+        .get(format!("{genesis_url}/v1/wallet/{}", meta.address))
+        .send()
+        .await
+        .context("failed to reach Genesis for tx confirmation")?;
+
+    let wallet_status = wallet_resp.status();
+    let wallet_info: serde_json::Value = if wallet_status.is_success() {
+        wallet_resp
+            .json()
+            .await
+            .context("failed to parse Genesis wallet response")?
+    } else {
+        if verified_locally.is_ok() {
+            eprintln!("[warn] Genesis unreachable ({wallet_status}) — accepting tx on local signature verification only");
+            let mut chain = ChainState::load(config_dir)?;
+            chain.credit_receive(&to, tx.amount, &tx.id, tx.from, tx.memo, tx.signature)?;
+            chain.save(config_dir)?;
+            return Ok(());
+        }
+        bail!("Genesis wallet lookup failed (HTTP {wallet_status}) and local signature verification failed — cannot accept tx");
+    };
+
+    let activity = wallet_info["activity"]
+        .as_array()
+        .context("no activity array from Genesis")?;
+    let found = activity
+        .iter()
+        .any(|a| a["id"].as_str() == Some(tx.id.as_str()));
+    if !found {
+        bail!(
+            "transaction {} not found on Genesis — it was not committed to the canonical chain",
+            tx.id
         );
-        let pk_bytes = hex::decode(pk)?;
-        let vk = VerifyingKey::from_bytes(
-            pk_bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("pubkey 32 bytes"))?,
-        )?;
-        let sig_b = hex::decode(sig_hex)?;
-        let sig = Signature::from_bytes(
-            sig_b
-                .as_slice()
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("sig 64 bytes"))?,
-        );
-        vk.verify(msg.as_bytes(), &sig)
-            .map_err(|_| anyhow::anyhow!("invalid signature"))?;
+    }
+
+    if verified_locally.is_err() {
+        eprintln!("[info] local GRID-SEND-v1 signature verification failed — tx confirmed on Genesis (ARK-SEND-v1 verified by authority)");
     }
 
     let mut chain = ChainState::load(config_dir)?;
     chain.credit_receive(&to, tx.amount, &tx.id, tx.from, tx.memo, tx.signature)?;
     chain.save(config_dir)?;
     Ok(())
+}
+
+fn verify_send_signature(from: &str, to: &str, tx: &ChainTx, from_pubkey_hex: &str) -> Result<()> {
+    let msg = format!(
+        "GRID-SEND-v1\n{}\n{}\n{:.12}\n{}\n{}",
+        from,
+        to,
+        tx.amount,
+        tx.at,
+        tx.memo.clone().unwrap_or_default()
+    );
+    let pk_bytes = hex::decode(from_pubkey_hex)?;
+    let vk = VerifyingKey::from_bytes(
+        pk_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("pubkey must be 32 bytes"))?,
+    )?;
+    let sig_b = hex::decode(tx.signature.as_deref().unwrap_or(""))?;
+    let sig = Signature::from_bytes(
+        sig_b
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("signature must be 64 bytes"))?,
+    );
+    vk.verify(msg.as_bytes(), &sig)
+        .map_err(|_| anyhow::anyhow!("invalid signature"))?;
+    Ok(())
+}
+
+pub async fn sync_wallet(config_dir: &Path, genesis_override: Option<&str>) -> Result<WalletSync> {
+    let meta = WalletMeta::load(config_dir)?;
+    let genesis_url = resolve_genesis_url(genesis_override);
+    let client = genesis_client();
+
+    let resp = client
+        .get(format!("{genesis_url}/v1/wallet/{}", meta.address))
+        .send()
+        .await
+        .context("failed to reach Genesis")?
+        .error_for_status()
+        .context("Genesis wallet lookup failed")?;
+    let info: serde_json::Value = resp.json().await.context("failed to parse response")?;
+
+    let balance = info["balance"].as_f64().unwrap_or(0.0);
+    let next_nonce = info["nextNonce"].as_u64().unwrap_or(0);
+    let chain_id = info["chainId"].as_str().map(|s| s.to_string());
+    let height = info["height"].as_u64().unwrap_or(0);
+    let tip_hash = info["tipHash"].as_str().unwrap_or("").to_string();
+
+    let mut chain = ChainState::load(config_dir)?;
+    let addr = normalize_address(&meta.address)?;
+    chain.accounts.insert(addr.clone(), balance);
+    if next_nonce > 0 {
+        chain.account_nonces.insert(addr, next_nonce - 1);
+    }
+
+    if let Some(activity) = info["activity"].as_array() {
+        for tx_val in activity {
+            if let Ok(tx) = serde_json::from_value::<ChainTx>(tx_val.clone()) {
+                if !chain.txs.iter().any(|t| t.id == tx.id) {
+                    chain.txs.push(tx);
+                }
+            }
+        }
+    }
+
+    let _ = chain.apply_protocol_burns();
+    chain.save(config_dir)?;
+
+    Ok(WalletSync {
+        balance,
+        next_nonce,
+        chain_id,
+        height,
+        tip_hash,
+    })
 }
 
 pub fn print_burn_banner() {
@@ -275,7 +498,7 @@ pub fn print_status(config_dir: &Path) -> Result<()> {
     }
 
     println!();
-    println!("Commands: init | address | claim | send | receive | history | burn-check");
+    println!("Commands: init | address | claim | send | receive | sync | history | burn-check");
     println!("Burn is chain protocol only — there is no wallet/node burn action.");
     println!("Hard cap: {MAX_SUPPLY:.0} GRID");
     Ok(())

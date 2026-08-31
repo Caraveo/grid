@@ -310,9 +310,9 @@ pub async fn act(config_dir: &Path, action: WalletAction) -> Result<ActionResult
         }
         WalletAction::Send { to, amount, memo } => {
             ensure_unlocked(config_dir)?;
-            let sent = send(config_dir, &to, amount, memo).await?;
-            let message = format!("Sent {:.6} GRID", sent.amount);
-            transaction = Some(sent);
+            let sent = send(config_dir, &to, amount, memo, None).await?;
+            let message = format!("Sent {:.6} GRID", sent.tx.amount);
+            transaction = Some(sent.tx);
             message
         }
         WalletAction::CreateSolana => {

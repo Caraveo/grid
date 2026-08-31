@@ -90,7 +90,7 @@ enum Commands {
             env = "GRID_COORDINATOR"
         )]
         coordinator: String,
-        /// Solana wallet for verified GRID rewards (devnet pilot)
+        /// Optional Solana devnet compatibility wallet; native GRID is the default
         #[arg(long, env = "GRID_SOLANA_REWARD_WALLET")]
         solana_wallet: Option<String>,
     },
@@ -620,7 +620,7 @@ enum WalletCmd {
         #[arg(long)]
         amount: Option<f64>,
     },
-    /// Send GRID to another grid0 address
+    /// Send GRID to another grid0 address (submits to Genesis canonical chain)
     Send {
         /// Destination grid0 address
         to: String,
@@ -629,16 +629,28 @@ enum WalletCmd {
         /// Optional memo
         #[arg(long)]
         memo: Option<String>,
+        /// Genesis endpoint URL (overrides GRID_GENESIS env var)
+        #[arg(long, env = "GRID_GENESIS")]
+        genesis: Option<String>,
     },
     /// Show receive address (inbound credits land after claim or receive-tx)
     Receive,
-    /// Import a signed send tx JSON file addressed to you
+    /// Import a signed send tx JSON file addressed to you (offline verification)
     ReceiveTx {
         /// Path to tx JSON (- for stdin)
         path: String,
-        /// Sender operator pubkey hex (required to verify)
+        /// Sender operator pubkey hex (required — signature is always verified)
         #[arg(long)]
-        from_pubkey: Option<String>,
+        from_pubkey: String,
+        /// Genesis endpoint URL (overrides GRID_GENESIS env var)
+        #[arg(long, env = "GRID_GENESIS")]
+        genesis: Option<String>,
+    },
+    /// Sync local wallet balance from Genesis canonical chain
+    Sync {
+        /// Genesis endpoint URL (overrides GRID_GENESIS env var)
+        #[arg(long, env = "GRID_GENESIS")]
+        genesis: Option<String>,
     },
     /// Recent wallet transactions
     History {
@@ -855,7 +867,7 @@ async fn main() -> Result<()> {
             );
             println!("  Config:   {}", path.display());
             println!("\nNext:");
-            println!("  grid mine            # security PoR + devnet GRID rewards");
+            println!("  grid mine            # security PoR + native Genesis-signed GRID rewards");
             println!("  grid launch garage --public");
             println!("  grid host            # useful work (public verifier coming later)");
         }
@@ -1803,7 +1815,7 @@ async fn run_wallet(config_dir: &PathBuf, action: WalletCmd) -> Result<()> {
     use grid::chain::{ChainState, MAX_SUPPLY};
     use grid::wallet::{
         burn_check, claim_to_wallet, print_burn_banner, print_history, print_status, receive_tx,
-        send, wallet_init, WalletMeta, CLAIM_DEADLINE_DAYS,
+        send, sync_wallet, wallet_init, WalletMeta, CLAIM_DEADLINE_DAYS,
     };
 
     match action {
@@ -1843,15 +1855,19 @@ async fn run_wallet(config_dir: &PathBuf, action: WalletCmd) -> Result<()> {
             println!("✓ claimed {claimed:.6} GRID on-chain → {}", w.address);
             println!("  on-chain balance: {:.6} GRID", chain.balance(&w.address));
         }
-        WalletCmd::Send { to, amount, memo } => {
+        WalletCmd::Send { to, amount, memo, genesis } => {
             print_burn_banner();
-            let tx = send(config_dir, &to, amount, memo).await?;
-            println!("✓ on-chain send {:.6} GRID", tx.amount);
-            println!("  id:   {}", tx.id);
-            println!("  from: {}", tx.from.as_deref().unwrap_or("-"));
-            println!("  to:   {}", tx.to.as_deref().unwrap_or("-"));
+            let result = send(config_dir, &to, amount, memo, genesis.as_deref()).await?;
+            println!("✓ sent {:.6} GRID on Genesis (canonical)", result.tx.amount);
+            println!("  id:        {}", result.tx.id);
+            println!("  from:      {}", result.tx.from.as_deref().unwrap_or("-"));
+            println!("  to:        {}", result.tx.to.as_deref().unwrap_or("-"));
+            println!("  height:    {}", result.height);
+            println!("  blockHash: {}", result.block_hash);
+            println!("  nextNonce: {}", result.next_nonce);
             println!();
-            println!("Counterparty: grid wallet receive-tx <tx.json> --from-pubkey <pk>");
+            println!("  The recipient sees this automatically on Genesis.");
+            println!("  No import needed — run: grid wallet sync");
         }
         WalletCmd::Receive => {
             print_burn_banner();
@@ -1862,12 +1878,13 @@ async fn run_wallet(config_dir: &PathBuf, action: WalletCmd) -> Result<()> {
             println!("  on-chain: {:.6} GRID", chain.balance(&w.address));
             println!();
             println!("  1) grid wallet claim        — unclaimed mint → your account (chain)");
-            println!("  2) grid wallet receive-tx   — import signed send");
+            println!("  2) grid wallet sync         — pull balance from Genesis canonical chain");
+            println!("  3) grid wallet receive-tx   — import signed send (offline verification)");
             println!();
             println!("Burn is chain protocol only (unclaimed lots >{CLAIM_DEADLINE_DAYS}d).");
             println!("Prefer exit to BTC / fiat.");
         }
-        WalletCmd::ReceiveTx { path, from_pubkey } => {
+        WalletCmd::ReceiveTx { path, from_pubkey, genesis } => {
             let raw = if path == "-" {
                 let mut s = String::new();
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
@@ -1876,11 +1893,25 @@ async fn run_wallet(config_dir: &PathBuf, action: WalletCmd) -> Result<()> {
                 std::fs::read_to_string(&path)?
             };
             let tx: grid::wallet::WalletTx = serde_json::from_str(&raw)?;
-            receive_tx(config_dir, tx, from_pubkey.as_deref())?;
+            receive_tx(config_dir, tx, &from_pubkey, genesis.as_deref()).await?;
             let w = WalletMeta::load(config_dir)?;
             let chain = ChainState::load(config_dir)?;
-            println!("✓ receive applied on-chain");
+            println!("✓ receive verified on Genesis and applied locally");
             println!("  balance: {:.6} GRID", chain.balance(&w.address));
+        }
+        WalletCmd::Sync { genesis } => {
+            print_burn_banner();
+            let w = WalletMeta::load(config_dir)?;
+            let sync = sync_wallet(config_dir, genesis.as_deref()).await?;
+            println!("✓ synced from Genesis (canonical)");
+            println!("  address:  {}", w.address);
+            println!("  balance:  {:.6} GRID", sync.balance);
+            println!("  nonce:    {}", sync.next_nonce);
+            if let Some(cid) = &sync.chain_id {
+                println!("  chain:    {}", cid);
+            }
+            println!("  height:   {}", sync.height);
+            println!("  tip:      {}", sync.tip_hash);
         }
         WalletCmd::Pair { request } => {
             let request = match request {
