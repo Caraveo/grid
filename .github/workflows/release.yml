@@ -84,11 +84,32 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
-      - name: Publish pre-alpha release
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           target_commitish: ${{ github.sha }}
-          prerelease: true
-          generate_release_notes: true
+          name: ${{ inputs.tag || github.ref_name }} — Current Genesis
+          prerelease: false
+          generate_release_notes: false
+          body: |
+            ## v0.4.1 — Current Genesis
+
+            The public Genesis now runs on the replacement chain. This CLI follows that chain.
+
+            ### Trust anchor
+            - `grid peer`, `grid mine`, and `grid node` pin leader `7d4e6492fe1942da73e3fca13813af7230aad700771bf85da6f5010dafe05c31`
+            - The wallet trust check uses the same leader
+            - Peers accept blocks signed by the Genesis at genesis.grid-compute.com
+
+            ### Install
+            ```
+            curl -fsSL https://grid-compute.com/downloads/install.sh | bash -s -- --force
+            ```
+
+            ### Binaries
+            - grid-darwin-aarch64 (macOS Apple Silicon)
+            - grid-darwin-x86_64 (macOS Intel)
+            - grid-linux-x86_64 (Linux)
+            - grid-windows-x86_64.exe (Windows)
           files: release-assets/*

@@ -20,8 +20,9 @@ mod truth;
 
 pub const CANONICAL_P2P_PEER: &str = "genesis.grid-compute.com:9900";
 pub const CANONICAL_TRUTH_URL: &str = "https://genesis.grid-compute.com";
+/// Ed25519 leader for the public Genesis at genesis.grid-compute.com.
 pub const CANONICAL_LEADER_PUBKEY: &str =
-    "bed7a2831dadf92016a480a6e2ae2ff77b745c6baac729387f4b1044bd158513";
+    "7d4e6492fe1942da73e3fca13813af7230aad700771bf85da6f5010dafe05c31";
 
 pub use keys::{
     export_operational_key, export_pubkey_hex, generate_keypair, generate_protected,
